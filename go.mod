@@ -1,9 +1,9 @@
 module gateway
 
-go 1.26.10
+go 1.27.5
 
 require (
-	github.com/didip/tollbooth/v7 v7.0.2
+	github.com/didip/tollbooth/v8 v8.2.5
 	github.com/gin-gonic/gin v1.12.0
 )
 
@@ -37,5 +37,6 @@ require (
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
+	golang.org/x/time v0.14.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )

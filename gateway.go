@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/didip/tollbooth/v7"
-	"github.com/didip/tollbooth/v7/limiter"
+	"github.com/didip/tollbooth/v8"
+	"github.com/didip/tollbooth/v8/limiter"
 	"github.com/gin-gonic/gin"
 )
 
@@ -132,18 +132,18 @@ func healthHandler(c *gin.Context) {
 }
 
 // limitByClientIP rate-limits using the same visitor IP as grants and lockouts.
-// Tollbooth v7 only understands RemoteAddr / X-Forwarded-For / X-Real-IP, so the
-// validated CLIENT_IP_HEADER value is copied into X-Real-IP for the lookup.
+// Tollbooth v8 takes a single IP lookup, so the validated CLIENT_IP_HEADER value
+// is copied into X-Real-IP and the limiter is pointed at that header.
 func limitByClientIP(lmt *limiter.Limiter, header string) gin.HandlerFunc {
-	lmt.SetIPLookups([]string{"X-Real-IP", "RemoteAddr"})
+	lmt.SetIPLookup(limiter.IPLookup{Name: "X-Real-IP"})
 	return func(c *gin.Context) {
 		ip := web.RealClientIP(c.Request, header)
 		if ip == "" {
 			ip = c.ClientIP()
 		}
-		if ip != "" {
-			c.Request.Header.Set("X-Real-IP", ip)
-		}
+		// Always set the key, so a request with no resolvable IP is not lumped
+		// into one shared bucket.
+		c.Request.Header.Set("X-Real-IP", ip)
 		if httpError := tollbooth.LimitByRequest(lmt, c.Writer, c.Request); httpError != nil {
 			c.AbortWithStatus(httpError.StatusCode)
 			return
