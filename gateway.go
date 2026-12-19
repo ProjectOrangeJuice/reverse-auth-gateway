@@ -9,14 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/didip/tollbooth/v8"
-	"github.com/didip/tollbooth/v8/limiter"
-	"github.com/gin-gonic/gin"
 )
 
 // defaultTrustedProxies is the set of hops directly in front of the gateway.
@@ -37,38 +35,29 @@ var defaultTrustedProxies = []string{
 }
 
 func main() {
-	configureGinMode()
-
 	handlers := web.SetupHandlers()
-	router := newRouter()
 
 	trustedProxies := getTrustedProxies()
 	if len(trustedProxies) > 0 {
-		if err := router.SetTrustedProxies(trustedProxies); err != nil {
+		if err := handlers.SetTrustedProxies(trustedProxies); err != nil {
 			log.Fatalf("invalid TRUSTED_PROXIES configuration: %v", err)
 		}
 	}
 
-	router.Use(securityHeaders)
-
 	// Coarse throttle on the auth endpoints. The real brute-force defense is the
 	// per-IP lockout in the web package (keyed on the resolved client IP); this
-	// just smooths bursts. Keys on CLIENT_IP_HEADER (same as grants/lockouts)
-	// rather than RemoteAddr, which is the fronting Caddy hop for every visitor.
-	authLim := tollbooth.NewLimiter(2, &limiter.ExpirableOptions{DefaultExpirationTTL: time.Hour})
-	authLim.SetBurst(5)
-	authLim.SetIgnoreURL(true)
+	// just smooths bursts.
+	authLim := newIPRateLimiter(2, 5, time.Hour)
 
 	// Higher limit for access checks (nginx/Caddy calls this per request)
-	accessLim := tollbooth.NewLimiter(50, &limiter.ExpirableOptions{DefaultExpirationTTL: time.Hour})
-	accessLim.SetIgnoreURL(true)
+	accessLim := newIPRateLimiter(50, 50, time.Hour)
 
-	clientIPHeader := handlers.ClientIPHeaderName()
-	router.GET("/health", healthHandler)
-	router.POST("/unlock", limitByClientIP(authLim, clientIPHeader), handlers.UnlockPage)
-	router.GET("/unlock", limitByClientIP(authLim, clientIPHeader), handlers.UnlockPage)
-	router.GET("/access", limitByClientIP(accessLim, clientIPHeader), handlers.AccessPage)
-	router.Static("/css", "web/src/css")
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", healthHandler)
+	mux.Handle("POST /unlock", limitByClientIP(authLim, handlers.ClientIP, http.HandlerFunc(handlers.UnlockPage)))
+	mux.Handle("GET /unlock", limitByClientIP(authLim, handlers.ClientIP, http.HandlerFunc(handlers.UnlockPage)))
+	mux.Handle("GET /access", limitByClientIP(accessLim, handlers.ClientIP, http.HandlerFunc(handlers.AccessPage)))
+	mux.Handle("GET /css/", staticCSSHandler("web/src/css"))
 
 	addr, err := listenAddr()
 	if err != nil {
@@ -81,7 +70,7 @@ func main() {
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		Handler:           router,
+		Handler:           recoverMiddleware(securityHeaders(mux)),
 	}
 
 	go func() {
@@ -102,54 +91,50 @@ func main() {
 	}
 }
 
-func configureGinMode() {
-	if os.Getenv("GIN_MODE") == "" {
-		gin.SetMode(gin.ReleaseMode)
-	}
+func recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("panic recovered: %v", rec)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
-func newRouter() *gin.Engine {
-	router := gin.New()
-	// Logger removed to reduce per-request allocations and log volume.
-	// Key events (grants, rejects, expirations) are still logged explicitly.
-	router.Use(gin.Recovery())
-	return router
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'")
+		next.ServeHTTP(w, r)
+	})
 }
 
-func securityHeaders(c *gin.Context) {
-	h := c.Writer.Header()
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
-	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'")
-	c.Next()
+func healthHandler(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
 }
 
-func healthHandler(c *gin.Context) {
-	c.Status(http.StatusOK)
-}
-
-// limitByClientIP rate-limits using the same visitor IP as grants and lockouts.
-// Tollbooth v8 takes a single IP lookup, so the validated CLIENT_IP_HEADER value
-// is copied into X-Real-IP and the limiter is pointed at that header.
-func limitByClientIP(lmt *limiter.Limiter, header string) gin.HandlerFunc {
-	lmt.SetIPLookup(limiter.IPLookup{Name: "X-Real-IP"})
-	return func(c *gin.Context) {
-		ip := web.RealClientIP(c.Request, header)
-		if ip == "" {
-			ip = c.ClientIP()
-		}
-		// Always set the key, so a request with no resolvable IP is not lumped
-		// into one shared bucket.
-		c.Request.Header.Set("X-Real-IP", ip)
-		if httpError := tollbooth.LimitByRequest(lmt, c.Writer, c.Request); httpError != nil {
-			c.AbortWithStatus(httpError.StatusCode)
+func staticCSSHandler(dir string) http.Handler {
+	fs := http.StripPrefix("/css/", http.FileServer(http.Dir(dir)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rel := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/css/")
+		if rel == "" || rel == "/css" || strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
 			return
 		}
-		c.Next()
-	}
+		info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		fs.ServeHTTP(w, r)
+	})
 }
 
 func listenAddr() (string, error) {
@@ -162,38 +147,6 @@ func listenAddr() (string, error) {
 		return "", fmt.Errorf("invalid PORT %q (want 1-65535)", port)
 	}
 	return ":" + port, nil
-}
-
-func safeGinLogFormatter(param gin.LogFormatterParams) string {
-	path := "/"
-	if param.Request != nil && param.Request.URL != nil && param.Request.URL.EscapedPath() != "" {
-		path = param.Request.URL.EscapedPath()
-	}
-
-	// Prefer the real client IP (from CLIENT_IP_HEADER) so logs show the
-	// per-visitor address rather than a Railway edge / proxy. Falls back to
-	// Gin's computed ClientIP (which may be the direct peer when the header
-	// is absent or invalid). The same preference+validation logic lives in
-	// web.RealClientIP and is used by the unlock/access handlers.
-	clientIP := param.ClientIP
-	if param.Request != nil {
-		hdr := os.Getenv("CLIENT_IP_HEADER")
-		if hdr == "" {
-			hdr = "X-Gateway-Client-IP"
-		}
-		if real := web.RealClientIP(param.Request, hdr); real != "" {
-			clientIP = real
-		}
-	}
-
-	return fmt.Sprintf("[GIN] %v | %3d | %13v | %15s | %-7s %q\n",
-		param.TimeStamp.Format("2006/01/02 - 15:04:05"),
-		param.StatusCode,
-		param.Latency,
-		clientIP,
-		param.Method,
-		path,
-	)
 }
 
 func getTrustedProxies() []string {

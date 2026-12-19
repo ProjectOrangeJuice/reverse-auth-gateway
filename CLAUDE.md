@@ -45,7 +45,7 @@ The server listens on port 9090.
 ## Architecture
 
 ### Main Entry Point
-[gateway.go](gateway.go) - Sets up Gin router, configures rate limiting, and defines routes:
+[gateway.go](gateway.go) - Sets up a stdlib `net/http` `ServeMux`, configures the built-in per-IP token-bucket rate limiter ([ratelimit.go](ratelimit.go)), and defines routes:
 - `GET /health` - Liveness probe (no auth, no rate limit)
 - `POST /unlock` - Password authentication with rate limiting (2 req/sec, burst 5, keyed on real client IP)
 - `GET /unlock` - Unlock page (same rate limit as POST)
@@ -81,7 +81,7 @@ All HTTP handlers and core logic are in the [web/](web/) package:
 - Each `authed` record has `recordEditLock` (mutex) protecting its auth timestamp and session token
 
 ### Security Features
-- Real client IP comes from `CLIENT_IP_HEADER` (Caddy → CF-Connecting-IP), so grants/checks key on the per-visitor IP, not a shared Cloudflare PoP (see `clientIP()` in [web/access.go](web/access.go))
+- Real client IP comes from `CLIENT_IP_HEADER` (Caddy → CF-Connecting-IP), so grants/checks key on the per-visitor IP, not a shared Cloudflare PoP (see `ClientIP()` in [web/access.go](web/access.go))
 - Per-IP lockout after `MAX_LOGIN_FAILURES` failed unlocks: returns HTTP 429 with `Retry-After` for `LOCKOUT_MINUTES` (see [web/lockout.go](web/lockout.go)). This is the primary brute-force defense on the cloud path, where fail2ban can't see the gateway logs.
 - Failed unlock POSTs return HTTP 401 (distinguishable in access logs); the page still renders for the user
 - Rate limiting on /unlock (2 req/sec, burst 5)
@@ -96,9 +96,8 @@ Tests cover:
 - Session-cookie setting and rejection behavior in [web/access_test.go](web/access_test.go)
 - Reusing the same session for repeat grants from one IP
 - Startup dedupe of persisted records for the same IP
-- Redacting query strings from Gin access logs in [gateway_test.go](gateway_test.go)
-- Accepting trusted proxy IP and CIDR values
-- Rate limiting behavior tests
+- Accepting trusted proxy IP and CIDR values and `X-Forwarded-For` / `X-Real-IP` fallback in [web/access_test.go](web/access_test.go)
+- Rate limiting burst, refill, TTL pruning, recovery middleware, and static CSS directory blocking in [gateway_test.go](gateway_test.go)
 
 ## Docker Deployment
 The [Dockerfile](Dockerfile) uses a `FROM scratch` base image (minimal attack surface) and copies:

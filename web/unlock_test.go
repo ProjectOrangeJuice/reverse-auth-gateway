@@ -7,44 +7,38 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
 
 const testPassword = "test-password"
 
 // postUnlock issues a POST /unlock from ip with the given password. The real
 // client IP is supplied via X-Gateway-Client-IP, the way the fronting Caddy
-// passes it. It returns gin's resolved status (CreateTestContext bypasses the
-// engine's WriteHeaderNow flush, so the recorder's own Code isn't reliable for
-// body-less responses) along with the recorder for header assertions.
+// passes it.
 func postUnlock(h *Handlers, ip, pass string) (int, *httptest.ResponseRecorder) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader("pass="+pass))
-	c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	c.Request.Header.Set("X-Gateway-Client-IP", ip)
-	h.UnlockPage(c)
-	return c.Writer.Status(), w
+	req := httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader("pass="+pass))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Gateway-Client-IP", ip)
+	h.UnlockPage(w, req)
+	return w.Code, w
 }
 
 func TestUnlockWrongPasswordReturns401(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 	h.unlockPasswd = testPassword
 	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
 
-	status, _ := postUnlock(&h, "203.0.113.7", "wrong")
+	status, w := postUnlock(&h, "203.0.113.7", "wrong")
 
 	if status != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on wrong password, got %d", status)
 	}
+	if !strings.Contains(w.Body.String(), "unlock") {
+		t.Fatalf("expected unlock page to still render on 401, got %q", w.Body.String())
+	}
 }
 
 func TestUnlockCorrectPasswordGrantsHeaderIP(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 	h.unlockPasswd = testPassword
 	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
@@ -70,8 +64,6 @@ func TestUnlockCorrectPasswordGrantsHeaderIP(t *testing.T) {
 }
 
 func TestUnlockLocksOutAfterRepeatedFailures(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers() // maxLoginFailures = 3
 	h.unlockPasswd = testPassword
 	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
@@ -105,8 +97,6 @@ func TestUnlockLocksOutAfterRepeatedFailures(t *testing.T) {
 }
 
 func TestUnlockSuccessClearsFailureCount(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers() // maxLoginFailures = 3
 	h.unlockPasswd = testPassword
 	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
@@ -127,21 +117,18 @@ func TestUnlockSuccessClearsFailureCount(t *testing.T) {
 }
 
 func TestUnlockOversizedBodyReturns413(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 	h.unlockPasswd = testPassword
 	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
 
 	body := "pass=" + strings.Repeat("a", unlockBodyLimit+1024)
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader(body))
-	c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	c.Request.Header.Set("X-Gateway-Client-IP", "203.0.113.7")
-	h.UnlockPage(c)
+	req := httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.7")
+	h.UnlockPage(w, req)
 
-	if c.Writer.Status() != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413, got %d", c.Writer.Status())
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", w.Code)
 	}
 }

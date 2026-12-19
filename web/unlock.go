@@ -1,42 +1,43 @@
 package web
 
 import (
+	"bytes"
 	"errors"
 	"log"
 	"net/http"
 	"strconv"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
 
-func (h *Handlers) UnlockPage(g *gin.Context) {
-	if g.Request.Method == http.MethodPost {
-		ip := h.clientIP(g)
+func (h *Handlers) UnlockPage(w http.ResponseWriter, r *http.Request) {
+	status := http.StatusOK
+
+	if r.Method == http.MethodPost {
+		ip := h.ClientIP(r)
 
 		if locked, retryIn := h.isLockedOut(ip); locked {
 			log.Printf("Rejecting login from locked-out IP %v (%ds remaining)", ip, int(retryIn.Seconds()))
-			g.Header("Retry-After", strconv.Itoa(int(retryIn.Seconds())+1))
-			g.Status(http.StatusTooManyRequests)
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryIn.Seconds())+1))
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 
-		g.Request.Body = http.MaxBytesReader(g.Writer, g.Request.Body, unlockBodyLimit)
-		if err := g.Request.ParseForm(); err != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, unlockBodyLimit)
+		if err := r.ParseForm(); err != nil {
 			log.Printf("Rejecting malformed unlock POST from %v: %v", ip, err)
 			var maxBytesError *http.MaxBytesError
 			if errors.As(err, &maxBytesError) {
-				g.Status(http.StatusRequestEntityTooLarge)
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				return
 			}
-			g.Status(http.StatusBadRequest)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
-		password, valid := validatePassword(g.Request.FormValue("pass"))
+		password, valid := validatePassword(r.FormValue("pass"))
 		if !valid {
 			log.Printf("Invalid password format from %v", ip)
-			g.Status(http.StatusBadRequest)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
@@ -44,25 +45,30 @@ func (h *Handlers) UnlockPage(g *gin.Context) {
 			record, err := h.addGranted(ip)
 			if err != nil {
 				log.Printf("Failed to create auth session for %v: %v", ip, err)
-				g.Status(http.StatusInternalServerError)
+				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
 			h.clearLoginAttempts(ip)
-			h.setSessionCookie(g, record)
+			h.setSessionCookie(w, record)
 		} else {
 			h.registerFailedLogin(ip)
 			log.Printf("Failed login from %v", ip)
 			go h.notify(ip, false)
 			// Return 401 (not 200) so a failed unlock is distinguishable in
 			// access logs; the page still renders below for the user.
-			g.Status(http.StatusUnauthorized)
+			status = http.StatusUnauthorized
 		}
 	}
 
-	if err := h.Templates.ExecuteTemplate(g.Writer, "unlock", nil); err != nil {
+	var buf bytes.Buffer
+	if err := h.Templates.ExecuteTemplate(&buf, "unlock", nil); err != nil {
 		log.Printf("Failed to render unlock page: %v", err)
-		g.Status(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
 }
 
 func (h *Handlers) addGranted(ip string) (*authed, error) {

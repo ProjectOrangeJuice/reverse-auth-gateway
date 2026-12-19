@@ -2,7 +2,7 @@ FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /build
 
-COPY go.mod go.sum ./
+COPY go.mod ./
 RUN go mod download
 
 COPY . .
@@ -16,8 +16,8 @@ COPY --from=builder /build/gateway gateway
 
 # Low-memory Go runtime tuning for smallest steady-state usage on Railway.
 # GOMEMLIMIT caps Go heap to control RSS; madvdontneed helps return memory to OS.
-ENV GOGC=100 \
-    GOMEMLIMIT=40MiB \
+ENV GOGC=25 \
+    GOMEMLIMIT=15MiB \
     GOMAXPROCS=1 \
     GODEBUG=madvdontneed=1
 
