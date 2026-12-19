@@ -1,58 +1,15 @@
 package main
 
 import (
+	"gateway/web"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/didip/tollbooth/v8"
-	"github.com/didip/tollbooth/v8/limiter"
-	"github.com/gin-gonic/gin"
 )
-
-func TestSafeGinLogFormatterDropsQuery(t *testing.T) {
-	request := httptest.NewRequest("GET", "/access?access_token=secret-token", nil)
-	output := safeGinLogFormatter(gin.LogFormatterParams{
-		Request: request,
-		Method:  request.Method,
-		Path:    request.URL.RequestURI(),
-	})
-
-	if strings.Contains(output, "secret-token") || strings.Contains(output, "access_token") {
-		t.Fatalf("expected query to be redacted from log output, got %q", output)
-	}
-	if !strings.Contains(output, `"/access"`) {
-		t.Fatalf("expected path to remain in log output, got %q", output)
-	}
-}
-
-func TestSafeGinLogFormatterUsesClientIPHeader(t *testing.T) {
-	// Simulate a request arriving from a Railway edge with the real client
-	// IP injected by Caddy via the custom header (the same mechanism used
-	// internally for grants and access checks).
-	req := httptest.NewRequest("GET", "/access", nil)
-	req.RemoteAddr = "79.127.178.82:54321" // the edge we do NOT want to log
-	req.Header.Set("X-Gateway-Client-IP", "203.0.113.77")
-
-	output := safeGinLogFormatter(gin.LogFormatterParams{
-		Request:  req,
-		Method:   req.Method,
-		Path:     req.URL.RequestURI(),
-		ClientIP: "79.127.178.82", // what Gin would normally compute
-	})
-
-	if !strings.Contains(output, "203.0.113.77") {
-		t.Fatalf("expected real client IP from header in log, got %q", output)
-	}
-	if strings.Contains(output, "79.127.178.82") {
-		t.Fatalf("did not expect edge IP to appear in log output, got %q", output)
-	}
-	if !strings.Contains(output, `"/access"`) {
-		t.Fatalf("expected path to remain in log output, got %q", output)
-	}
-}
 
 func TestGetTrustedProxiesAcceptsIPsAndCIDRs(t *testing.T) {
 	t.Setenv("TRUSTED_PROXIES", "10.0.0.1, 100.64.0.0/10, invalid")
@@ -106,24 +63,21 @@ func TestListenAddrDefaultAndValidation(t *testing.T) {
 }
 
 func TestHealthHandlerOK(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/health", nil)
-	healthHandler(c)
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthHandler(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
 }
 
 func TestSecurityHeaders(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-	router.Use(securityHeaders)
-	router.GET("/x", func(c *gin.Context) { c.Status(http.StatusOK) })
+	handler := securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
 
 	w := httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/x", nil))
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/x", nil))
 
 	if w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing nosniff, headers=%v", w.Header())
@@ -139,16 +93,91 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestRecoverMiddleware(t *testing.T) {
+	handler := recoverMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}))
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/panic", nil))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on panic, got %d", w.Code)
+	}
+}
+
+func TestStaticCSSHandlerServesFileAndBlocksDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "style.css"), []byte("body{color:red}"), 0600); err != nil {
+		t.Fatalf("write css: %v", err)
+	}
+
+	handler := staticCSSHandler(dir)
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/css/style.css", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for style.css, got %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "body{color:red}") {
+		t.Fatalf("unexpected css body: %q", w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/css/", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for directory listing, got %d", w.Code)
+	}
+
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/css/missing.css", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing file, got %d", w.Code)
+	}
+}
+
+func TestIPRateLimiterRefillBurstAndPrune(t *testing.T) {
+	lmt := newIPRateLimiter(2, 2, time.Hour)
+	now := time.Now()
+
+	if !lmt.allow("203.0.113.10", now) {
+		t.Fatal("expected first burst token allowed")
+	}
+	if !lmt.allow("203.0.113.10", now) {
+		t.Fatal("expected second burst token allowed")
+	}
+	if lmt.allow("203.0.113.10", now) {
+		t.Fatal("expected third immediate request rejected")
+	}
+	// After 500ms at 2 req/sec, 1 token should be refilled.
+	if !lmt.allow("203.0.113.10", now.Add(500*time.Millisecond)) {
+		t.Fatal("expected token refill after 500ms")
+	}
+	if lmt.allow("203.0.113.10", now.Add(500*time.Millisecond)) {
+		t.Fatal("expected bucket empty again after consuming refilled token")
+	}
+	// After TTL+1s, lazy prune should drop the stale entry.
+	lmt.allow("203.0.113.20", now.Add(time.Hour+time.Second))
+	lmt.mu.Lock()
+	_, exists := lmt.buckets["203.0.113.10"]
+	lmt.mu.Unlock()
+	if exists {
+		t.Fatal("expected stale bucket to be pruned after TTL")
+	}
+}
+
 func TestLimitByClientIPKeysOnHeaderNotRemoteAddr(t *testing.T) {
-	gin.SetMode(gin.TestMode)
+	lmt := newIPRateLimiter(1, 1, time.Hour)
+	clientIP := func(r *http.Request) string {
+		if ip := web.RealClientIP(r, "X-Gateway-Client-IP"); ip != "" {
+			return ip
+		}
+		return r.RemoteAddr
+	}
 
-	lmt := tollbooth.NewLimiter(1, &limiter.ExpirableOptions{DefaultExpirationTTL: time.Hour})
-	lmt.SetBurst(1)
-
-	router := gin.New()
-	router.GET("/unlock", limitByClientIP(lmt, "X-Gateway-Client-IP"), func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
+	handler := limitByClientIP(lmt, clientIP, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
 
 	hit := func(remote, header string) int {
 		req := httptest.NewRequest(http.MethodGet, "/unlock", nil)
@@ -157,7 +186,7 @@ func TestLimitByClientIPKeysOnHeaderNotRemoteAddr(t *testing.T) {
 			req.Header.Set("X-Gateway-Client-IP", header)
 		}
 		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
+		handler.ServeHTTP(w, req)
 		return w.Code
 	}
 

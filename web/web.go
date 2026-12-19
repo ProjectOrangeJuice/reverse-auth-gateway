@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -32,6 +33,7 @@ type Handlers struct {
 	cookieDomain   string
 	cookieName     string
 	clientIPHeader string
+	trustedProxies []netip.Prefix
 
 	loginLock        sync.Mutex
 	loginAttempts    map[string]*loginAttempt

@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
 
 type legacyPersistedAuthed struct {
@@ -24,8 +22,6 @@ type legacyPersistedAuthed struct {
 }
 
 func TestAccessPageSetsSessionCookieForAuthorizedIP(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 	h.granted["203.0.113.10"] = &authed{
 		IP:         "203.0.113.10",
@@ -34,14 +30,13 @@ func TestAccessPageSetsSessionCookieForAuthorizedIP(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/access", nil)
-	c.Request.RemoteAddr = "203.0.113.10:12345"
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "203.0.113.10:12345"
 
-	h.AccessPage(c)
+	h.AccessPage(w, req)
 
-	if c.Writer.Status() != http.StatusOK {
-		t.Fatalf("expected status %d, got %d", http.StatusOK, c.Writer.Status())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, w.Code)
 	}
 
 	setCookie := w.Header().Get("Set-Cookie")
@@ -51,8 +46,6 @@ func TestAccessPageSetsSessionCookieForAuthorizedIP(t *testing.T) {
 }
 
 func TestAccessPageDoesNotSetSessionCookieForExistingValidSession(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 	h.granted["203.0.113.10"] = &authed{
 		IP:         "203.0.113.10",
@@ -61,15 +54,14 @@ func TestAccessPageDoesNotSetSessionCookieForExistingValidSession(t *testing.T) 
 	}
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/access", nil)
-	c.Request.RemoteAddr = "198.51.100.20:12345"
-	c.Request.AddCookie(&http.Cookie{Name: "gateway_session", Value: "session-token"})
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.20:12345"
+	req.AddCookie(&http.Cookie{Name: "gateway_session", Value: "session-token"})
 
-	h.AccessPage(c)
+	h.AccessPage(w, req)
 
-	if c.Writer.Status() != http.StatusOK {
-		t.Fatalf("expected status %d, got %d", http.StatusOK, c.Writer.Status())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, w.Code)
 	}
 	if setCookie := w.Header().Get("Set-Cookie"); setCookie != "" {
 		t.Fatalf("expected no refreshed cookie for existing session, got %q", setCookie)
@@ -77,19 +69,16 @@ func TestAccessPageDoesNotSetSessionCookieForExistingValidSession(t *testing.T) 
 }
 
 func TestAccessPageDoesNotSetSessionCookieForUnauthorizedIP(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/access", nil)
-	c.Request.RemoteAddr = "198.51.100.20:12345"
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.20:12345"
 
-	h.AccessPage(c)
+	h.AccessPage(w, req)
 
-	if c.Writer.Status() != http.StatusUnauthorized {
-		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, c.Writer.Status())
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, w.Code)
 	}
 	if setCookie := w.Header().Get("Set-Cookie"); setCookie != "" {
 		t.Fatalf("expected no cookie for unauthorized request, got %q", setCookie)
@@ -213,8 +202,6 @@ func TestLoadGrantedDedupesByIPAndPreservesFirstSession(t *testing.T) {
 }
 
 func TestAccessPagePrefersClientIPHeader(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	h := newTestHandlers()
 	h.granted["203.0.113.50"] = &authed{
 		IP:         "203.0.113.50",
@@ -223,21 +210,18 @@ func TestAccessPagePrefersClientIPHeader(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/access", nil)
-	c.Request.RemoteAddr = "198.51.100.1:12345" // shared proxy / PoP address
-	c.Request.Header.Set("X-Gateway-Client-IP", "203.0.113.50")
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.1:12345" // shared proxy / PoP address
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.50")
 
-	h.AccessPage(c)
+	h.AccessPage(w, req)
 
-	if c.Writer.Status() != http.StatusOK {
-		t.Fatalf("expected 200 when the client-IP header matches a grant, got %d", c.Writer.Status())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 when the client-IP header matches a grant, got %d", w.Code)
 	}
 }
 
 func TestAccessPageClientIPHeaderOverridesProxyAddr(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	// Regression guard for the core bug: a stranger sharing the granted
 	// proxy/PoP address must NOT be authorized off that shared address.
 	h := newTestHandlers()
@@ -248,15 +232,52 @@ func TestAccessPageClientIPHeaderOverridesProxyAddr(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/access", nil)
-	c.Request.RemoteAddr = "198.51.100.1:12345"                 // granted, but shared
-	c.Request.Header.Set("X-Gateway-Client-IP", "203.0.113.99") // real visitor, not granted
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.1:12345"                 // granted, but shared
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.99") // real visitor, not granted
 
-	h.AccessPage(c)
+	h.AccessPage(w, req)
 
-	if c.Writer.Status() != http.StatusUnauthorized {
-		t.Fatalf("expected 401 when the real client IP is not granted, got %d", c.Writer.Status())
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when the real client IP is not granted, got %d", w.Code)
+	}
+}
+
+func TestClientIPTrustedProxyFallback(t *testing.T) {
+	h := newTestHandlers()
+	if err := h.SetTrustedProxies([]string{"10.0.0.0/8", "100.64.0.0/10"}); err != nil {
+		t.Fatalf("SetTrustedProxies: %v", err)
+	}
+
+	// Untrusted peer cannot spoof X-Forwarded-For or X-Real-IP.
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.5:4444"
+	req.Header.Set("X-Forwarded-For", "203.0.113.1")
+	req.Header.Set("X-Real-IP", "203.0.113.2")
+	if got := h.ClientIP(req); got != "198.51.100.5" {
+		t.Fatalf("untrusted peer: expected 198.51.100.5, got %q", got)
+	}
+
+	// Trusted peer walks X-Forwarded-For right-to-left skipping trusted hops.
+	req = httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "10.0.0.2:4444"
+	req.Header.Set("X-Forwarded-For", "198.51.100.9, 203.0.113.42, 100.64.0.5")
+	if got := h.ClientIP(req); got != "203.0.113.42" {
+		t.Fatalf("trusted peer XFF: expected 203.0.113.42, got %q", got)
+	}
+
+	// CLIENT_IP_HEADER still takes precedence over X-Forwarded-For.
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.77")
+	if got := h.ClientIP(req); got != "203.0.113.77" {
+		t.Fatalf("explicit header: expected 203.0.113.77, got %q", got)
+	}
+
+	// Trusted peer with X-Real-IP only.
+	req = httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "10.0.0.2:4444"
+	req.Header.Set("X-Real-IP", "203.0.113.88")
+	if got := h.ClientIP(req); got != "203.0.113.88" {
+		t.Fatalf("trusted peer X-Real-IP: expected 203.0.113.88, got %q", got)
 	}
 }
 
