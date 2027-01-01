@@ -5,6 +5,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,7 +212,7 @@ func TestAccessPagePrefersClientIPHeader(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/access", nil)
-	req.RemoteAddr = "198.51.100.1:12345" // shared proxy / PoP address
+	req.RemoteAddr = "10.0.0.2:12345" // fronting Caddy hop (trusted proxy)
 	req.Header.Set("X-Gateway-Client-IP", "203.0.113.50")
 
 	h.AccessPage(w, req)
@@ -225,15 +226,15 @@ func TestAccessPageClientIPHeaderOverridesProxyAddr(t *testing.T) {
 	// Regression guard for the core bug: a stranger sharing the granted
 	// proxy/PoP address must NOT be authorized off that shared address.
 	h := newTestHandlers()
-	h.granted["198.51.100.1"] = &authed{
-		IP:         "198.51.100.1",
+	h.granted["10.0.0.2"] = &authed{
+		IP:         "10.0.0.2",
 		AuthedTime: time.Now(),
 		Session:    "session-token",
 	}
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/access", nil)
-	req.RemoteAddr = "198.51.100.1:12345"                 // granted, but shared
+	req.RemoteAddr = "10.0.0.2:12345"                     // granted, but shared
 	req.Header.Set("X-Gateway-Client-IP", "203.0.113.99") // real visitor, not granted
 
 	h.AccessPage(w, req)
@@ -375,6 +376,16 @@ func TestPasswordMatchesIsLengthIndependent(t *testing.T) {
 }
 
 func newTestHandlers() Handlers {
+	// Handlers see the fronting proxy hop (a private address) as the peer, as
+	// in production; the client-IP header is only honoured from that hop.
+	var trusted []netip.Prefix
+	for _, entry := range []string{"10.0.0.0/8", "127.0.0.1/8", "::1/128"} {
+		prefix, err := parseProxyPrefix(entry)
+		if err != nil {
+			panic(err)
+		}
+		trusted = append(trusted, prefix)
+	}
 	return Handlers{
 		Templates:        template.Must(template.New("unlock").Parse("unlock")),
 		expirationDays:   30,
@@ -384,5 +395,47 @@ func newTestHandlers() Handlers {
 		loginAttempts:    make(map[string]*loginAttempt),
 		maxLoginFailures: 3,
 		lockoutDuration:  time.Minute,
+		trustedProxies:   trusted,
+	}
+}
+
+func TestAccessPageRejectsClientIPHeaderFromUntrustedPeer(t *testing.T) {
+	h := newTestHandlers()
+	h.granted["203.0.113.50"] = &authed{
+		IP:         "203.0.113.50",
+		AuthedTime: time.Now(),
+		Session:    "session-token",
+	}
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.5:4444" // not a trusted proxy hop
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.50")
+
+	h.AccessPage(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for a header-bearing request from an untrusted peer, got %d", w.Code)
+	}
+	if setCookie := w.Header().Get("Set-Cookie"); setCookie != "" {
+		t.Fatalf("expected no cookie for a rejected request, got %q", setCookie)
+	}
+}
+
+func TestClientIPIgnoresHeaderFromUntrustedPeer(t *testing.T) {
+	h := newTestHandlers()
+
+	req := httptest.NewRequest(http.MethodGet, "/access", nil)
+	req.RemoteAddr = "198.51.100.5:4444"
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.50")
+
+	if got := h.ClientIP(req); got != "198.51.100.5" {
+		t.Fatalf("expected the peer address for an untrusted header sender, got %q", got)
+	}
+
+	// The same header from the trusted front hop is honoured.
+	req.RemoteAddr = "10.0.0.2:4444"
+	if got := h.ClientIP(req); got != "203.0.113.50" {
+		t.Fatalf("expected the header IP from a trusted proxy, got %q", got)
 	}
 }

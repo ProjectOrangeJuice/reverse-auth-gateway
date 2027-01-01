@@ -11,6 +11,13 @@ import (
 )
 
 func (h *Handlers) AccessPage(w http.ResponseWriter, r *http.Request) {
+	// Only the fronting proxy may assert the visitor IP; a request bearing the
+	// client-IP header from anything else is refused before any decision is
+	// made (see rejectUntrustedClientIPHeader).
+	if h.rejectUntrustedClientIPHeader(w, r) {
+		return
+	}
+
 	connectorIP := h.ClientIP(r)
 
 	if cookie, err := r.Cookie(h.cookieName); err == nil {
@@ -110,8 +117,9 @@ func (h *Handlers) setSessionCookie(w http.ResponseWriter, authRecord *authed) {
 	})
 }
 
-// SetTrustedProxies configures the proxy IPs/CIDRs trusted for X-Forwarded-For
-// and X-Real-IP fallback when CLIENT_IP_HEADER is absent.
+// SetTrustedProxies configures the proxy IPs/CIDRs trusted for
+// X-Forwarded-For and X-Real-IP fallback when CLIENT_IP_HEADER is absent —
+// and, critically, the only peers whose CLIENT_IP_HEADER value is honoured.
 func (h *Handlers) SetTrustedProxies(raw []string) error {
 	prefixes := make([]netip.Prefix, 0, len(raw))
 	for _, entry := range raw {
@@ -166,39 +174,89 @@ func RealClientIP(r *http.Request, headerName string) string {
 	return ""
 }
 
-// ClientIP returns the real per-visitor IP. Behind Cloudflare + Railway, the
-// connecting peer is a private Railway hop, so the fronting Caddy injects the
-// resolved client IP via clientIPHeader (default X-Gateway-Client-IP). We trust
-// that header because the gateway is only reachable from Caddy over the internal
-// network. Falls back to trusted-proxy X-Forwarded-For / X-Real-IP / RemoteAddr
-// for local/dev, or if the header is missing or malformed.
-func (h *Handlers) ClientIP(r *http.Request) string {
-	if ip := RealClientIP(r, h.clientIPHeader); ip != "" {
-		return ip
+// peerAddr returns the connecting peer's address from r.RemoteAddr.
+func peerAddr(r *http.Request) (netip.Addr, bool) {
+	if r == nil {
+		return netip.Addr{}, false
 	}
-	fallback := h.fallbackClientIP(r)
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	return addr, true
+}
+
+// rejectUntrustedClientIPHeader refuses a request that carries the client-IP
+// header from a peer that is not in TRUSTED_PROXIES. Only the fronting proxy
+// may assert the visitor IP: anyone else sending the header is spoofing (or a
+// misconfigured proxy), and keying the request on the peer address instead
+// would collapse every visitor onto one grant. Failing closed keeps a
+// misconfigured or internet-exposed gateway from silently granting shared
+// access. It writes the response and reports true when the request was
+// rejected.
+func (h *Handlers) rejectUntrustedClientIPHeader(w http.ResponseWriter, r *http.Request) bool {
+	if h.clientIPHeader == "" {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get(h.clientIPHeader)) == "" {
+		return false
+	}
+	if peer, ok := peerAddr(r); ok && h.isTrustedProxy(peer) {
+		return false
+	}
+	log.Printf("Rejecting request from %v: %s header sent by a peer that is not a trusted proxy", r.RemoteAddr, h.clientIPHeader)
+	http.Error(w, "Forbidden", http.StatusForbidden)
+	return true
+}
+
+// ClientIP returns the real per-visitor IP. Behind Cloudflare + Railway, the
+// connecting peer is the fronting Caddy on the private Railway network, which
+// injects the resolved client IP via clientIPHeader (default
+// X-Gateway-Client-IP). That header is only honoured when the peer is a
+// trusted proxy (TRUSTED_PROXIES; default private/CGNAT/Tailscale/loopback
+// ranges): any other peer could spoof it, so its header is ignored and the
+// request falls back to the peer's own address. The auth handlers reject
+// header-bearing requests from untrusted peers outright (403), see
+// rejectUntrustedClientIPHeader. Falls back to trusted-proxy
+// X-Forwarded-For / X-Real-IP / RemoteAddr for local/dev, or if the header is
+// missing or malformed.
+func (h *Handlers) ClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	if h.clientIPHeader != "" {
 		if v := strings.TrimSpace(r.Header.Get(h.clientIPHeader)); v != "" {
-			log.Printf("Ignoring invalid %s header %q from %v", h.clientIPHeader, v, fallback)
+			if net.ParseIP(v) != nil {
+				if peer, ok := peerAddr(r); ok && h.isTrustedProxy(peer) {
+					return v
+				}
+				log.Printf("Ignoring %s header %q from %v: peer is not a trusted proxy", h.clientIPHeader, v, r.RemoteAddr)
+			} else {
+				log.Printf("Ignoring invalid %s header %q from %v", h.clientIPHeader, v, r.RemoteAddr)
+			}
 		}
 	}
-	return fallback
+	return h.fallbackClientIP(r)
 }
 
 func (h *Handlers) fallbackClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	host := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	peerAddr, err := netip.ParseAddr(host)
-	if err != nil {
+	peerAddr, ok := peerAddr(r)
+	if !ok {
+		host := strings.TrimSpace(r.RemoteAddr)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
 		return host
-	}
-	if peerAddr.Is4In6() {
-		peerAddr = peerAddr.Unmap()
 	}
 	if !h.isTrustedProxy(peerAddr) {
 		return peerAddr.String()

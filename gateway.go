@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"gateway/web"
 	"log"
@@ -23,6 +24,13 @@ import (
 // it explicitly via CLIENT_IP_HEADER. So we only trust the immediate private /
 // Tailscale hop here. The Cloudflare ranges were removed deliberately: trusting
 // them let a shared PoP egress IP masquerade as the client.
+//
+// The same set gates the CLIENT_IP_HEADER itself: the gateway binds :PORT on
+// all interfaces (the Railway private network reaches it as
+// reverse-auth-gateway.railway.internal:8080), so the connecting peer is the
+// only thing that distinguishes the fronting Caddy from anyone else who can
+// reach the port. A request carrying the header from a peer outside this set
+// is rejected with 403 (fail closed) and the header is never used as an IP.
 var defaultTrustedProxies = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
@@ -34,7 +42,17 @@ var defaultTrustedProxies = []string{
 	"fe80::/10",
 }
 
+// healthcheckFlag makes the binary probe its own /health endpoint and exit
+// non-zero when unhealthy. The runtime image is FROM scratch (no shell, no
+// curl), so the container HEALTHCHECK re-executes the binary with this flag.
+var healthcheckFlag = flag.Bool("healthcheck", false, "probe the local /health endpoint and exit 0 when healthy")
+
 func main() {
+	flag.Parse()
+	if *healthcheckFlag {
+		os.Exit(probeOwnHealth())
+	}
+
 	handlers := web.SetupHandlers()
 
 	trustedProxies := getTrustedProxies()
@@ -89,6 +107,34 @@ func main() {
 	if err := server.Shutdown(ctx); err != nil {
 		log.Fatalf("server shutdown: %v", err)
 	}
+}
+
+// probeOwnHealth implements -healthcheck: it GETs the local /health endpoint
+// and returns a process exit code (0 healthy, 1 otherwise).
+func probeOwnHealth() int {
+	addr, err := listenAddr()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
+		return 1
+	}
+	if err := probeHealth("http://127.0.0.1"+addr+"/health", 2*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func probeHealth(url string, timeout time.Duration) error {
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, url)
+	}
+	return nil
 }
 
 func recoverMiddleware(next http.Handler) http.Handler {
