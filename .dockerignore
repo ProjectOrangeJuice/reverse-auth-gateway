@@ -1,0 +1,10 @@
+# Keep the build context to source only: no prebuilt binaries, no persisted
+# grants (granted_ips.json holds live session tokens), no VCS metadata.
+.git
+.claude
+.codex
+bin
+gateway
+gatewayDocker
+granted_ips.json
+granted_ips.json.tmp

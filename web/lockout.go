@@ -5,6 +5,13 @@ import (
 	"time"
 )
 
+// maxLoginAttemptKeys caps the per-IP failure/lockout table. Each entry is a
+// map key plus a small struct; the cap keeps the table inside the container's
+// GOMEMLIMIT=15MiB. Once the table is full and stale entries have been swept,
+// new IPs fail closed: their unlock attempts are refused (429) until entries
+// expire instead of letting the map grow without bound.
+const maxLoginAttemptKeys = 1024
+
 // loginAttempt tracks failed unlock attempts for a single client IP so repeated
 // guesses can be locked out. Behind Cloudflare the only throttle on the cloud
 // path is per-IP, so this is the primary brute-force defense against a single
@@ -32,8 +39,10 @@ func (h *Handlers) isLockedOut(ip string) (bool, time.Duration) {
 }
 
 // registerFailedLogin records a failed unlock for the IP and locks it out once
-// the failure threshold is reached.
-func (h *Handlers) registerFailedLogin(ip string) {
+// the failure threshold is reached. It reports false when the tracking table
+// is full and the IP is not already tracked (fail closed): the caller must
+// refuse the attempt rather than proceed untracked.
+func (h *Handlers) registerFailedLogin(ip string) bool {
 	h.loginLock.Lock()
 	defer h.loginLock.Unlock()
 
@@ -44,6 +53,15 @@ func (h *Handlers) registerFailedLogin(ip string) {
 	now := time.Now()
 	a := h.loginAttempts[ip]
 	if a == nil {
+		if len(h.loginAttempts) >= maxLoginAttemptKeys {
+			// Sweep stale entries before deciding; only fail closed if the
+			// table is still full.
+			h.pruneLoginAttemptsLocked(now)
+			if len(h.loginAttempts) >= maxLoginAttemptKeys {
+				log.Printf("Login-attempt table full (%d entries); refusing to track new IP %s", len(h.loginAttempts), ip)
+				return false
+			}
+		}
 		a = &loginAttempt{}
 		h.loginAttempts[ip] = a
 	}
@@ -55,6 +73,14 @@ func (h *Handlers) registerFailedLogin(ip string) {
 		a.failures = 0
 		log.Printf("Locking out %s until %v after repeated failed logins", ip, a.lockedUntil)
 	}
+
+	// Keep the table swept while it is under pressure so stale entries are
+	// reclaimed well before the hourly cleanup tick.
+	if len(h.loginAttempts) >= maxLoginAttemptKeys/2 {
+		h.pruneLoginAttemptsLocked(now)
+	}
+
+	return true
 }
 
 // clearLoginAttempts drops any failure/lockout state for the IP, called after a
@@ -72,6 +98,10 @@ func (h *Handlers) pruneLoginAttempts(now time.Time) {
 	h.loginLock.Lock()
 	defer h.loginLock.Unlock()
 
+	h.pruneLoginAttemptsLocked(now)
+}
+
+func (h *Handlers) pruneLoginAttemptsLocked(now time.Time) {
 	for ip, a := range h.loginAttempts {
 		if now.After(a.lockedUntil) && now.Sub(a.lastSeen) > time.Hour {
 			delete(h.loginAttempts, ip)

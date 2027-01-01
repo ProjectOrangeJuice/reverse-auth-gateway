@@ -6,27 +6,50 @@ import (
 	"time"
 )
 
+const (
+	// defaultMaxRateLimitKeys caps the number of client keys tracked per
+	// limiter. Each entry is a map key plus a small struct; the cap keeps the
+	// limiter well inside the container's GOMEMLIMIT=15MiB even when a flood
+	// of distinct IPs hits an endpoint.
+	defaultMaxRateLimitKeys = 1024
+	// maxRateLimitPruneInterval bounds how long stale buckets can linger: the
+	// table is swept at least this often regardless of the bucket TTL.
+	maxRateLimitPruneInterval = time.Minute
+)
+
 type tokenBucket struct {
 	tokens   float64
 	lastSeen time.Time
 }
 
 type ipRateLimiter struct {
-	mu        sync.Mutex
-	rate      float64
-	burst     float64
-	ttl       time.Duration
-	buckets   map[string]*tokenBucket
-	lastPrune time.Time
+	mu         sync.Mutex
+	rate       float64
+	burst      float64
+	ttl        time.Duration
+	maxKeys    int
+	pruneEvery time.Duration
+	buckets    map[string]*tokenBucket
+	lastPrune  time.Time
 }
 
 func newIPRateLimiter(rate float64, burst int, ttl time.Duration) *ipRateLimiter {
+	return newIPRateLimiterWithMaxKeys(rate, burst, ttl, defaultMaxRateLimitKeys)
+}
+
+func newIPRateLimiterWithMaxKeys(rate float64, burst int, ttl time.Duration, maxKeys int) *ipRateLimiter {
+	pruneEvery := maxRateLimitPruneInterval
+	if ttl > 0 && ttl < pruneEvery {
+		pruneEvery = ttl
+	}
 	return &ipRateLimiter{
-		rate:      rate,
-		burst:     float64(burst),
-		ttl:       ttl,
-		buckets:   make(map[string]*tokenBucket),
-		lastPrune: time.Now(),
+		rate:       rate,
+		burst:      float64(burst),
+		ttl:        ttl,
+		maxKeys:    maxKeys,
+		pruneEvery: pruneEvery,
+		buckets:    make(map[string]*tokenBucket),
+		lastPrune:  time.Now(),
 	}
 }
 
@@ -34,7 +57,7 @@ func (l *ipRateLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.ttl > 0 && (now.Sub(l.lastPrune) >= l.ttl || (len(l.buckets) > 1024 && now.Sub(l.lastPrune) >= time.Minute)) {
+	if l.ttl > 0 && now.Sub(l.lastPrune) >= l.pruneEvery {
 		l.pruneLocked(now)
 	}
 
@@ -42,6 +65,14 @@ func (l *ipRateLimiter) allow(key string, now time.Time) bool {
 	if !ok {
 		if l.burst < 1 {
 			return false
+		}
+		if l.maxKeys > 0 && len(l.buckets) >= l.maxKeys {
+			// Table is full: sweep stale buckets before deciding, then fail
+			// closed for new keys rather than growing past maxKeys.
+			l.pruneLocked(now)
+			if len(l.buckets) >= l.maxKeys {
+				return false
+			}
 		}
 		l.buckets[key] = &tokenBucket{
 			tokens:   l.burst - 1,

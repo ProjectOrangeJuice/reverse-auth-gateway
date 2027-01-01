@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -42,6 +41,10 @@ type Handlers struct {
 
 	slackWebhook string // optional Incoming Webhook URL (from SLACK_WEBHOOK_URL; "" = silent no-op)
 	httpClient   *http.Client
+
+	notifyOnce           sync.Once
+	notifyCh             chan notifyEvent
+	notifyCoalesceWindow time.Duration
 }
 
 const (
@@ -124,19 +127,20 @@ func SetupHandlers() *Handlers {
 	slackWebhook := slackWebhookFromEnv(os.Getenv("SLACK_WEBHOOK_URL"))
 
 	h := Handlers{
-		Templates:        templates,
-		unlockPasswd:     unlockPasswd,
-		persistFile:      persistFile,
-		expirationDays:   expirationDays,
-		cookieDomain:     cookieDomain,
-		cookieName:       cookieName,
-		clientIPHeader:   clientIPHeader,
-		granted:          make(map[string]*authed),
-		loginAttempts:    make(map[string]*loginAttempt),
-		maxLoginFailures: maxLoginFailures,
-		lockoutDuration:  time.Duration(lockoutMinutes) * time.Minute,
-		slackWebhook:     slackWebhook,
-		httpClient:       &http.Client{Timeout: 5 * time.Second},
+		Templates:            templates,
+		unlockPasswd:         unlockPasswd,
+		persistFile:          persistFile,
+		expirationDays:       expirationDays,
+		cookieDomain:         cookieDomain,
+		cookieName:           cookieName,
+		clientIPHeader:       clientIPHeader,
+		granted:              make(map[string]*authed),
+		loginAttempts:        make(map[string]*loginAttempt),
+		maxLoginFailures:     maxLoginFailures,
+		lockoutDuration:      time.Duration(lockoutMinutes) * time.Minute,
+		slackWebhook:         slackWebhook,
+		httpClient:           &http.Client{Timeout: 5 * time.Second},
+		notifyCoalesceWindow: defaultNotifyCoalesceWindow,
 	}
 
 	// Load persisted IPs on startup
@@ -144,6 +148,12 @@ func SetupHandlers() *Handlers {
 
 	// Start background cleanup goroutine
 	go h.cleanupExpiredIPs()
+
+	// Start the single Slack notifier worker up front when notifications are
+	// configured, so the request path only ever enqueues (see web/notify.go).
+	if slackWebhook != "" {
+		h.startNotifier()
+	}
 
 	return &h
 }
@@ -499,37 +509,5 @@ func snapshotPersisted(record *authed) persistedAuthed {
 		IP:         record.IP,
 		AuthedTime: record.AuthedTime,
 		Session:    record.Session,
-	}
-}
-
-// notify sends a Slack notification (if configured) for successful unlock or incorrect password attempt.
-func (h *Handlers) notify(ip string, unlocked bool) {
-	if h.slackWebhook == "" {
-		return
-	}
-
-	text := ip + " incorrect password"
-	if unlocked {
-		text = ip + " unlocked"
-	}
-
-	payload := map[string]string{"text": text}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("Failed to marshal Slack payload: %v", err)
-		return
-	}
-
-	client := h.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
-	resp, err := client.Post(h.slackWebhook, "application/json", bytes.NewReader(data))
-	if resp != nil {
-		resp.Body.Close()
-	}
-	if err != nil {
-		log.Printf("Failed to send Slack notification: %v", err)
-		return
 	}
 }

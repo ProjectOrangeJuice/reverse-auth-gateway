@@ -10,6 +10,13 @@ import (
 )
 
 func (h *Handlers) UnlockPage(w http.ResponseWriter, r *http.Request) {
+	// Only the fronting proxy may assert the visitor IP; a request bearing the
+	// client-IP header from anything else is refused before any decision is
+	// made (see rejectUntrustedClientIPHeader).
+	if h.rejectUntrustedClientIPHeader(w, r) {
+		return
+	}
+
 	status := http.StatusOK
 
 	if r.Method == http.MethodPost {
@@ -51,9 +58,21 @@ func (h *Handlers) UnlockPage(w http.ResponseWriter, r *http.Request) {
 			h.clearLoginAttempts(ip)
 			h.setSessionCookie(w, record)
 		} else {
-			h.registerFailedLogin(ip)
+			if !h.registerFailedLogin(ip) {
+				// Lockout table is full: fail closed for untracked IPs rather
+				// than let the table grow past maxLoginAttemptKeys.
+				log.Printf("Lockout table full; refusing unlock attempt from %v", ip)
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
 			log.Printf("Failed login from %v", ip)
-			go h.notify(ip, false)
+			// Queued for the single notifier worker and coalesced per IP; a
+			// failed unlock no longer spawns a goroutine + Slack POST (see
+			// web/notify.go). An IP that is already locked out never reaches
+			// here: isLockedOut short-circuits with 429 above, so lockout
+			// only suppresses the per-failure notifications.
+			h.notify(ip, false)
 			// Return 401 (not 200) so a failed unlock is distinguishable in
 			// access logs; the page still renders below for the user.
 			status = http.StatusUnauthorized
@@ -93,7 +112,7 @@ func (h *Handlers) addGranted(ip string) (*authed, error) {
 	log.Printf("Adding %v to allowed list", ip)
 
 	go h.saveGranted()
-	go h.notify(ip, true)
+	h.notify(ip, true)
 
 	return record, nil
 }

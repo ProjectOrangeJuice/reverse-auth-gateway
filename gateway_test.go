@@ -200,3 +200,45 @@ func TestLimitByClientIPKeysOnHeaderNotRemoteAddr(t *testing.T) {
 		t.Fatalf("different visitor sharing proxy hop: expected 200, got %d", code)
 	}
 }
+
+func TestProbeHealth(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(healthHandler))
+	defer healthy.Close()
+	if err := probeHealth(healthy.URL+"/health", time.Second); err != nil {
+		t.Fatalf("healthy endpoint: %v", err)
+	}
+
+	unhealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unhealthy.Close()
+	if err := probeHealth(unhealthy.URL+"/health", time.Second); err == nil {
+		t.Fatal("expected an error for a non-200 health response")
+	}
+
+	closed := httptest.NewServer(http.HandlerFunc(healthHandler))
+	url := closed.URL + "/health"
+	closed.Close()
+	if err := probeHealth(url, 200*time.Millisecond); err == nil {
+		t.Fatal("expected an error when nothing is listening")
+	}
+}
+
+func TestIPRateLimiterMaxKeysFailsClosed(t *testing.T) {
+	lmt := newIPRateLimiterWithMaxKeys(1, 1, time.Hour, 2)
+	now := time.Now()
+
+	if !lmt.allow("203.0.113.1", now) || !lmt.allow("203.0.113.2", now) {
+		t.Fatal("expected both keys below the cap to be allowed")
+	}
+	if lmt.allow("203.0.113.3", now) {
+		t.Fatal("expected a new key beyond maxKeys to be refused (fail closed)")
+	}
+	if !lmt.allow("203.0.113.1", now.Add(2*time.Second)) {
+		t.Fatal("expected tracked keys to keep working while the table is full")
+	}
+	// Past the TTL the stale buckets are swept and new keys fit again.
+	if !lmt.allow("203.0.113.4", now.Add(time.Hour+time.Second)) {
+		t.Fatal("expected a new key to be allowed after stale buckets were pruned")
+	}
+}

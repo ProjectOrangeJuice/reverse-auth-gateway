@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,6 +19,7 @@ func postUnlock(h *Handlers, ip, pass string) (int, *httptest.ResponseRecorder) 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader("pass="+pass))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "10.0.0.2:12345" // fronting Caddy hop (trusted proxy)
 	req.Header.Set("X-Gateway-Client-IP", ip)
 	h.UnlockPage(w, req)
 	return w.Code, w
@@ -125,10 +127,72 @@ func TestUnlockOversizedBodyReturns413(t *testing.T) {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "10.0.0.2:12345" // fronting Caddy hop (trusted proxy)
 	req.Header.Set("X-Gateway-Client-IP", "203.0.113.7")
 	h.UnlockPage(w, req)
 
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413, got %d", w.Code)
+	}
+}
+
+func TestUnlockRejectsClientIPHeaderFromUntrustedPeer(t *testing.T) {
+	h := newTestHandlers()
+	h.unlockPasswd = testPassword
+	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader("pass="+testPassword))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "198.51.100.5:4444" // direct, untrusted peer
+	req.Header.Set("X-Gateway-Client-IP", "203.0.113.7")
+	h.UnlockPage(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for a header-bearing request from an untrusted peer, got %d", w.Code)
+	}
+	if findTestGrant(&h, "203.0.113.7") != nil {
+		t.Fatal("an untrusted header-bearing request must not create a grant")
+	}
+}
+
+func TestRegisterFailedLoginFailsClosedWhenTableFull(t *testing.T) {
+	h := newTestHandlers()
+	for i := 0; i < maxLoginAttemptKeys; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", i/256, i%256)
+		if !h.registerFailedLogin(ip) {
+			t.Fatalf("entry %d: expected a new IP below the cap to be tracked", i)
+		}
+	}
+	if ok := h.registerFailedLogin("203.0.113.250"); ok {
+		t.Fatal("expected a new IP to fail closed once the table is full")
+	}
+	if ok := h.registerFailedLogin("198.51.0.0"); !ok {
+		t.Fatal("expected an already-tracked IP to keep being tracked")
+	}
+	if got := len(h.loginAttempts); got != maxLoginAttemptKeys {
+		t.Fatalf("expected the table to stay at %d entries, got %d", maxLoginAttemptKeys, got)
+	}
+}
+
+func TestUnlockFailsClosedWhenLockoutTableFull(t *testing.T) {
+	h := newTestHandlers()
+	h.unlockPasswd = testPassword
+	h.persistFile = filepath.Join(t.TempDir(), "granted.json")
+	h.loginAttempts = make(map[string]*loginAttempt, maxLoginAttemptKeys)
+	now := time.Now()
+	for i := 0; i < maxLoginAttemptKeys; i++ {
+		h.loginAttempts[fmt.Sprintf("198.51.%d.%d", i/256, i%256)] = &loginAttempt{lastSeen: now}
+	}
+
+	status, w := postUnlock(&h, "203.0.113.200", "wrong")
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when the lockout table is full, got %d", status)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After on the fail-closed response")
+	}
+	if findTestGrant(&h, "203.0.113.200") != nil {
+		t.Fatal("no grant must be created for a refused unlock attempt")
 	}
 }
